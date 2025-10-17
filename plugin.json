@@ -5,7 +5,7 @@
     "f",
     "file",
     "doc",
-    "recoll",
+    "recoll"
   ],
   "Name": "Recoll document search",
   "Description": "Search documents using Recoll",
