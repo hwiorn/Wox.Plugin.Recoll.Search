@@ -1,0 +1,40 @@
+{
+  "Id": "B4B4BBFD-102D-4815-90B8-997EDFC98578",
+  "TriggerKeywords": [
+    "*",
+    "f",
+    "file",
+    "doc",
+    "recoll",
+  ],
+  "Name": "Recoll document search",
+  "Description": "Search documents using Recoll",
+  "Author": "Tim Lee <hwiorn@gmail.com>",
+  "Version": "0.0.1",
+  "MinWoxVersion": "2.0.0",
+  "Runtime": "python",
+  "Website": "https://github.com/hwiorn/Wox.Plugin.Recoll.Search",
+  "Entry": "RecollSearch/main.py",
+  "Icon": "relative:image/app.png",
+  "SupportedOS": [
+    "windows",
+    "linux",
+    "darwin"
+  ],
+  "SettingDefinitions": [
+    {
+      "Type": "textbox",
+      "Value": {
+        "Key": "recoll_config",
+        "DefaultValue": "{\n  \"recoll-path\": \"\",\n  \"extra-flags\": \"-a\",\n  \"profiles\": [\n    {\n      \"profile\": \"Default\",\n      \"recoll-config\": \"~/.recoll\"\n    },\n    {\n      \"profile\": \"Documents\",\n      \"recoll-config\": \"~/.recoll-docs\"\n    },\n    {\n      \"profile\": \"Work\",\n      \"recoll-config\": \"~/.recoll-work\"\n    }\n  ]\n}",
+        "Label": "Recoll Configuration",
+        "MaxLines": 100,
+        "Tooltip": "Recoll configuration including command path, extra flags, and profiles",
+        "Style": {
+          "PaddingRight": 10,
+          "Width": 500
+        }
+      }
+    }
+  ]
+}
