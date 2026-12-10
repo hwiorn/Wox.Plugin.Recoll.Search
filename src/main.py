@@ -209,20 +209,19 @@ class RecollSearchPlugin(Plugin):
             return url[7:]  # Remove "file://" prefix
         return url
 
-    async def open_path_action(self, ctx: ActionContext) -> None:
+    async def open_path_action(self, ctx: Context, action_context: ActionContext) -> None:
         """Open the document file"""
-        data = json.loads(ctx.context_data)
-        url = data.get("url", "")
+        url = action_context.context_data.get("url", "")
 
         if not url:
-            await self.api.notify(Context.new(), "Error: Missing file URL")
+            await self.api.notify(ctx, "Error: Missing file URL")
             return
 
         try:
             file_path = self._get_file_path(url)
 
             if not file_path or not os.path.exists(file_path):
-                await self.api.notify(Context.new(), f"Error: File not found: {file_path}")
+                await self.api.notify(ctx, f"Error: File not found: {file_path}")
                 return
 
             # Open with default application
@@ -235,20 +234,19 @@ class RecollSearchPlugin(Plugin):
                 os.startfile(file_path)  # type: ignore[attr-defined]
 
         except Exception as e:
-            await self.api.notify(Context.new(), f"Error opening file: {str(e)}")
+            await self.api.notify(ctx, f"Error opening file: {str(e)}")
 
-    async def copy_path_action(self, ctx: ActionContext) -> None:
+    async def copy_path_action(self, ctx: Context, action_context: ActionContext) -> None:
         """Copy the file path to clipboard"""
-        data = json.loads(ctx.context_data)
-        url = data.get("url", "")
+        url = action_context.context_data.get("url", "")
 
         if not url:
-            await self.api.notify(Context.new(), "Error: Missing file URL")
+            await self.api.notify(ctx, "Error: Missing file URL")
             return
 
         file_path = self._get_file_path(url)
         if not file_path:
-            await self.api.notify(Context.new(), "Error: Invalid file URL")
+            await self.api.notify(ctx, "Error: Invalid file URL")
             return
 
         system = platform.system()
@@ -264,9 +262,9 @@ class RecollSearchPlugin(Plugin):
             elif system == "Windows":
                 subprocess.run(["clip"], input=file_path.encode(), check=True)
 
-            await self.api.notify(Context.new(), "File path copied to clipboard")
+            await self.api.notify(ctx, "File path copied to clipboard")
         except Exception as e:
-            await self.api.notify(Context.new(), f"Failed to copy file path: {str(e)}")
+            await self.api.notify(ctx, f"Failed to copy file path: {str(e)}")
 
     async def query(self, ctx: Context, query: Query) -> List[Result]:
         results: List[Result] = []
@@ -353,15 +351,18 @@ class RecollSearchPlugin(Plugin):
                 sub_title = " | ".join(subtitle_parts) if subtitle_parts else item["filename"]
 
                 # Build actions
+                action_context_data = {"url": url}
                 actions = [
                     ResultAction(
                         name="Open file",
                         action=self.open_path_action,
                         is_default=True,
+                        context_data=action_context_data,
                     ),
                     ResultAction(
                         name="Copy path",
                         action=self.copy_path_action,
+                        context_data=action_context_data,
                     ),
                 ]
 
@@ -394,11 +395,6 @@ class RecollSearchPlugin(Plugin):
                         image_data="image/app.png",
                     ),
                     preview=preview,
-                    context_data=json.dumps(
-                        {
-                            "url": url,
-                        }
-                    ),
                     actions=actions,
                 )
 

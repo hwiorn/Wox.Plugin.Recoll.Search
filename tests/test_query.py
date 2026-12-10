@@ -1,36 +1,68 @@
+import json
 import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from src.main import NotmuchSearchPlugin
+from wox_plugin import ActionContext, Context, PluginInitParams, Query
+
+from src.main import RecollSearchPlugin
 
 
-class TestNotmuchSearchPlugin(unittest.TestCase):
-    def setUp(self):
-        self.plugin = NotmuchSearchPlugin()
+class TestRecollSearchPlugin(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.plugin = RecollSearchPlugin()
+        self.api = MagicMock()
+        self.api.notify = AsyncMock()
+        self.api.log = AsyncMock()
+        self.api.get_setting = AsyncMock(
+            return_value=json.dumps(
+                {
+                    "recoll-path": "/usr/local/bin/recollq",
+                    "extra-flags": "-a",
+                    "profiles": [{"profile": "Default", "recoll-config": "~/.recoll"}],
+                }
+            )
+        )
+        with (
+            patch("src.main.os.path.isfile", return_value=True),
+            patch("src.main.os.access", return_value=True),
+        ):
+            await self.plugin.init(Context.new(), PluginInitParams(api=self.api, plugin_directory="/tmp"))
 
-    def test_query_format_without_prefix(self):
-        """Test that queries without prefixes get subject: and body: added"""
-        query = "ruby rails"
-        formatted = self.plugin._format_query(query)
-        self.assertEqual(formatted, 'subject:"ruby rails" or body:"ruby rails"')
+    async def test_query_returns_wox_0_0_97_compatible_results(self) -> None:
+        recoll_stdout = (
+            "url = file:///tmp/sample.pdf\n"
+            "filename = sample.pdf\n"
+            "title = Sample Document\n"
+            "author = Alice\n"
+            "mimetype = application/pdf\n"
+            "abstract = Sample document abstract\n"
+        )
+        fake_proc = MagicMock(returncode=0, stdout=recoll_stdout, stderr="")
 
-    def test_query_format_with_prefix(self):
-        """Test that queries with prefixes are left unchanged"""
-        query = "subject:ruby from:alice"
-        formatted = self.plugin._format_query(query)
-        self.assertEqual(formatted, "subject:ruby from:alice")
+        query = MagicMock(spec=Query)
+        query.search = "sample"
 
-    def test_has_notmuch_prefix(self):
-        """Test prefix detection"""
-        self.assertTrue(self.plugin._has_notmuch_prefix("subject:test"))
-        self.assertTrue(self.plugin._has_notmuch_prefix("from:alice"))
-        self.assertFalse(self.plugin._has_notmuch_prefix("plain query"))
+        with (
+            patch("src.main.os.path.exists", return_value=True),
+            patch("src.main.subprocess.run", return_value=fake_proc),
+        ):
+            results = await self.plugin.query(Context.new(), query)
 
-    def test_clean_filename(self):
-        """Test filename cleaning"""
-        dirty = "My Document / Test : File"
-        clean = self.plugin._clean_filename(dirty)
-        self.assertNotIn("/", clean)
-        self.assertNotIn(":", clean)
+        self.assertEqual(len(results), 1)
+        result = results[0]
+        self.assertEqual(result.title, "[Default] Sample Document")
+        self.assertEqual(result.actions[0].context_data, {"url": "file:///tmp/sample.pdf"})
+        self.assertEqual(result.actions[1].context_data, {"url": "file:///tmp/sample.pdf"})
+
+        ctx = Context.new()
+        action_ctx = ActionContext(result_id="", result_action_id="", context_data=result.actions[0].context_data)
+        with (
+            patch("src.main.os.path.exists", return_value=True),
+            patch("src.main.platform.system", return_value="Darwin"),
+            patch("src.main.subprocess.Popen") as mock_open,
+        ):
+            await self.plugin.open_path_action(ctx, action_ctx)
+            mock_open.assert_called_once_with(["open", "/tmp/sample.pdf"])
 
 
 if __name__ == "__main__":

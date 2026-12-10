@@ -10,7 +10,7 @@
   "Name": "Recoll document search",
   "Description": "Search documents using Recoll",
   "Author": "Tim Lee <hwiorn@gmail.com>",
-  "Version": "0.0.1",
+  "Version": "0.0.2",
   "MinWoxVersion": "2.0.0",
   "Runtime": "python",
   "Website": "https://github.com/hwiorn/Wox.Plugin.Recoll.Search",
