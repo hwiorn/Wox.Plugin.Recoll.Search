@@ -67,17 +67,26 @@ class RecollSearchPlugin(Plugin):
         Returns:
             Full path to command or None if not found
         """
-        # Expand path if provided
+        # Expand path if provided; fall back to PATH / well-known locations on other OSes
         if config_path and config_path.strip():
             expanded_path = os.path.expanduser(os.path.expandvars(config_path))
             if os.path.isfile(expanded_path) and os.access(expanded_path, os.X_OK):
                 return expanded_path
-            # If path was provided but not valid, don't fall back to PATH search
-            # This makes it clear that the configured path is wrong
-            return None
 
-        # Use shutil.which to find in PATH
-        return shutil.which(command_name)
+        found = shutil.which(command_name)
+        if found:
+            return found
+
+        for candidate in (
+            f"/Applications/Recoll.app/Contents/MacOS/{command_name}",
+            f"/home/linuxbrew/.linuxbrew/bin/{command_name}",
+            f"/opt/homebrew/bin/{command_name}",
+            f"/usr/bin/{command_name}",
+            os.path.expanduser(f"~/.local/bin/{command_name}"),
+        ):
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        return None
 
     def _expand_path(self, path: str) -> str:
         """Expand ~ and environment variables in path"""
@@ -104,18 +113,20 @@ class RecollSearchPlugin(Plugin):
         formatted_query = self._format_query(query)
 
         # Build recollq command
-        # -c: config directory, -n: max results, -a: all fields, -F: output fields
-        cmd = [self.recoll_cmd, "-c", config_path, "-n", str(limit), "-a"]
+        # -c: config directory, -n: max results, -m: dump metadata (field = value), -a: all terms
+        cmd = [self.recoll_cmd, "-c", config_path, "-n", str(limit), "-m", "-a"]
 
-        # Add extra flags if configured
+        # Add extra flags if configured (avoid duplicating -a or -m)
         if self.extra_flags:
-            flags = self.extra_flags.strip().split()
+            flags = [f for f in self.extra_flags.strip().split() if f not in ("-a", "-m")]
             cmd.extend(flags)
 
         cmd.append(formatted_query)
 
+        env = {**os.environ, "XAPIAN_CJK_NGRAM": "1"}
+
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10.0)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10.0, env=env)
 
             if result.returncode != 0:
                 return [{"error": True, "profile": profile_name, "message": f"Recoll search failed: {result.stderr}"}]
@@ -134,65 +145,77 @@ class RecollSearchPlugin(Plugin):
         except Exception as e:
             return [{"error": True, "profile": profile_name, "message": f"Error: {str(e)}"}]
 
-    def _parse_recoll_output(self, output: str, profile: str, config_path: str) -> List[Dict[str, Any]]:
-        """Parse recoll output with -a flag
+    def _finalize_recoll_record(self, current_result: dict[str, str], profile: str, config_path: str) -> dict[str, Any]:
+        url = current_result.get("url", "")
+        filename = current_result.get("filename", "")
+        title = current_result.get("title", "")
+        abstract = current_result.get("abstract", "")
+        mimetype = current_result.get("mimetype") or current_result.get("mtype", "")
 
-        Recoll outputs results in blocks separated by blank lines:
-        field = value
-        field = value
-        ...
-        [blank line]
-        field = value
-        ...
-        """
+        # Resolve Annex shadow mirror paths back to real ~/annex/<rel_path>
+        if "/annex-recoll/shadow/" in url and "X-Annex-Path:" in abstract:
+            marker = "X-Annex-Path:"
+            after = abstract.split(marker, 1)[1].strip()
+            for stop_token in (" X-Annex-Status:", " X-Annex-Prev-Paths:", " X-Annex-Key:", "\n"):
+                if stop_token in after:
+                    after = after.split(stop_token, 1)[0].strip()
+            if after:
+                real_path = os.path.expanduser(os.path.join("~/annex", after))
+                url = f"file://{real_path}"
+                filename = os.path.basename(after)
+                if not title:
+                    title = after
+
+        return {
+            "error": False,
+            "profile": profile,
+            "config_path": config_path,
+            "url": url,
+            "filename": filename,
+            "title": title,
+            "author": current_result.get("author", ""),
+            "mtime": current_result.get("mtime", ""),
+            "fmtime": current_result.get("fmtime", ""),
+            "mimetype": mimetype,
+            "abstract": abstract,
+        }
+
+    def _parse_recoll_output(self, output: str, profile: str, config_path: str) -> list[dict[str, Any]]:
+        """Parse recollq -m output (header line followed by field = value lines)."""
         results = []
-        current_result: Dict[str, str] = {}
+        current_result: dict[str, str] = {}
 
-        for line in output.split("\n"):
-            line = line.strip()
+        for raw_line in output.split("\n"):
+            line = raw_line.strip()
 
-            # Empty line indicates end of current result
             if not line:
                 if current_result:
-                    # Build result dictionary
-                    result = {
-                        "error": False,
-                        "profile": profile,
-                        "config_path": config_path,
-                        "url": current_result.get("url", ""),
-                        "filename": current_result.get("filename", ""),
-                        "title": current_result.get("title", ""),
-                        "author": current_result.get("author", ""),
-                        "mtime": current_result.get("mtime", ""),
-                        "fmtime": current_result.get("fmtime", ""),
-                        "mimetype": current_result.get("mimetype", ""),
-                        "abstract": current_result.get("abstract", ""),
-                    }
-                    results.append(result)
+                    results.append(self._finalize_recoll_record(current_result, profile, config_path))
                     current_result = {}
                 continue
 
-            # Parse field = value
+            if "\t[" in raw_line and " = " not in line:
+                if current_result:
+                    results.append(self._finalize_recoll_record(current_result, profile, config_path))
+                    current_result = {}
+                parts = raw_line.split("\t")
+                if len(parts) >= 2:
+                    current_result["mtype"] = parts[0].strip()
+                    raw_url = parts[1].strip()
+                    if raw_url.startswith("[") and raw_url.endswith("]"):
+                        current_result["url"] = raw_url[1:-1]
+                if len(parts) >= 3:
+                    raw_fn = parts[2].strip()
+                    if raw_fn.startswith("[") and raw_fn.endswith("]"):
+                        current_result["filename"] = raw_fn[1:-1]
+                continue
+
             if " = " in line:
                 field, value = line.split(" = ", 1)
                 current_result[field.strip()] = value.strip()
 
-        # Don't forget the last result if file doesn't end with blank line
         if current_result:
-            result = {
-                "error": False,
-                "profile": profile,
-                "config_path": config_path,
-                "url": current_result.get("url", ""),
-                "filename": current_result.get("filename", ""),
-                "title": current_result.get("title", ""),
-                "author": current_result.get("author", ""),
-                "mtime": current_result.get("mtime", ""),
-                "fmtime": current_result.get("fmtime", ""),
-                "mimetype": current_result.get("mimetype", ""),
-                "abstract": current_result.get("abstract", ""),
-            }
-            results.append(result)
+            results.append(self._finalize_recoll_record(current_result, profile, config_path))
 
         return results
 
