@@ -13,15 +13,13 @@ class TestRecollSearchPlugin(unittest.IsolatedAsyncioTestCase):
         self.api = MagicMock()
         self.api.notify = AsyncMock()
         self.api.log = AsyncMock()
-        self.api.get_setting = AsyncMock(
-            return_value=json.dumps(
-                {
-                    "recoll-path": "/usr/local/bin/recollq",
-                    "extra-flags": "-a",
-                    "profiles": [{"profile": "Default", "recoll-config": "~/.recoll"}],
-                }
-            )
-        )
+        settings = {
+            "recoll_path": "/usr/local/bin/recollq",
+            "extra_flags": "-a",
+            "profiles": json.dumps([{"profile": "Default", "recoll-config": "~/.recoll"}]),
+        }
+        self.api.get_setting = AsyncMock(side_effect=lambda _ctx, key: settings.get(key, ""))
+        self.api.on_setting_changed = AsyncMock()
         with (
             patch("src.main.os.path.isfile", return_value=True),
             patch("src.main.os.access", return_value=True),

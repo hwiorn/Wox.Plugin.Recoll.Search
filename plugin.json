@@ -23,17 +23,60 @@
   ],
   "SettingDefinitions": [
     {
+      "Type": "head",
+      "Value": {
+        "Content": "Recoll Binary & Options"
+      }
+    },
+    {
+      "Type": "filePath",
+      "IsPlatformSpecific": true,
+      "Value": {
+        "Key": "recoll_path",
+        "Label": "recollq Executable",
+        "DefaultValue": "",
+        "Tooltip": "Optional path to recollq binary. Leave empty for automatic OS/PATH detection."
+      }
+    },
+    {
       "Type": "textbox",
       "Value": {
-        "Key": "recoll_config",
-        "DefaultValue": "{\n  \"recoll-path\": \"\",\n  \"extra-flags\": \"-a\",\n  \"profiles\": [\n    {\n      \"profile\": \"Default\",\n      \"recoll-config\": \"~/.recoll\"\n    },\n    {\n      \"profile\": \"Documents\",\n      \"recoll-config\": \"~/.recoll-docs\"\n    },\n    {\n      \"profile\": \"Work\",\n      \"recoll-config\": \"~/.recoll-work\"\n    }\n  ]\n}",
-        "Label": "Recoll Configuration",
-        "MaxLines": 100,
-        "Tooltip": "Recoll configuration including command path, extra flags, and profiles",
-        "Style": {
-          "PaddingRight": 10,
-          "Width": 500
-        }
+        "Key": "extra_flags",
+        "Label": "Extra recollq Flags",
+        "DefaultValue": "",
+        "MaxLines": 1,
+        "Tooltip": "Additional flags passed to recollq (optional; -m and -a are already included)."
+      }
+    },
+    {
+      "Type": "head",
+      "Value": {
+        "Content": "Recoll Profiles"
+      }
+    },
+    {
+      "Type": "table",
+      "Value": {
+        "Key": "profiles",
+        "Title": "Recoll Index Profiles",
+        "Tooltip": "Each row defines a Recoll profile and its configuration directory (e.g. ~/.recoll, ~/.recoll-annex).",
+        "DefaultValue": "[{\"profile\":\"System\",\"recoll-config\":\"~/.recoll\"},{\"profile\":\"Annex\",\"recoll-config\":\"~/.recoll-annex\"}]",
+        "Columns": [
+          {
+            "Key": "profile",
+            "Label": "Profile",
+            "Type": "text",
+            "Width": 160,
+            "Tooltip": "Display name shown in search results"
+          },
+          {
+            "Key": "recoll-config",
+            "Label": "Config Directory",
+            "Type": "dirPath",
+            "Width": 380,
+            "Tooltip": "Path to Recoll configuration directory containing recoll.conf"
+          }
+        ]
       }
     }
   ]

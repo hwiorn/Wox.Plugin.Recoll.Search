@@ -38,24 +38,65 @@ class RecollSearchPlugin(Plugin):
         self.extra_flags = ""
         self.max_lines = 10
 
-        # Load recoll configuration from settings
+        await self._load_settings(ctx)
+
+        if hasattr(self.api, "on_setting_changed"):
+            try:
+                await self.api.on_setting_changed(ctx, self._on_setting_changed)
+            except Exception:
+                pass
+
+    async def _on_setting_changed(self, ctx: Context, key: str, value: str) -> None:
+        if key in ("recoll_path", "extra_flags", "profiles", "recoll_config"):
+            await self._load_settings(ctx)
+
+    async def _load_settings(self, ctx: Context) -> None:
+        recoll_path_config = ""
+        extra_flags = ""
+        profiles: list[dict[str, str]] = []
+
+        # 1. Load structured Wox 2.5.x settings (filePath / textbox / table)
         try:
-            config_json = await self.api.get_setting(ctx, "recoll_config")
-            config = json.loads(config_json)
-
-            recoll_path_config = config.get("recoll-path", "")
-            self.extra_flags = config.get("extra-flags", "")
-
-            # Find recollq command
-            self.recoll_cmd = self._find_command(recoll_path_config, "recollq")
-
-            # Load profiles
-            profiles = config.get("profiles", [])
-            # Filter out profiles without recoll-config
-            self.profiles = [p for p in profiles if p.get("recoll-config")]
-        except (json.JSONDecodeError, Exception):
-            # If config fails to load, leave defaults (will show error in query)
+            raw_path = await self.api.get_setting(ctx, "recoll_path")
+            if isinstance(raw_path, str):
+                recoll_path_config = raw_path.strip()
+        except Exception:
             pass
+
+        try:
+            raw_flags = await self.api.get_setting(ctx, "extra_flags")
+            if isinstance(raw_flags, str):
+                extra_flags = raw_flags.strip()
+        except Exception:
+            pass
+
+        try:
+            raw_profiles = await self.api.get_setting(ctx, "profiles")
+            if isinstance(raw_profiles, str) and raw_profiles.strip():
+                parsed = json.loads(raw_profiles)
+                if isinstance(parsed, list):
+                    profiles = [p for p in parsed if isinstance(p, dict) and p.get("recoll-config")]
+        except Exception:
+            pass
+
+        # 2. Fallback to legacy single JSON `recoll_config` setting if structured profiles are empty
+        if not profiles:
+            try:
+                config_json = await self.api.get_setting(ctx, "recoll_config")
+                if isinstance(config_json, str) and config_json.strip():
+                    config = json.loads(config_json)
+                    if isinstance(config, dict):
+                        recoll_path_config = recoll_path_config or str(config.get("recoll-path", ""))
+                        extra_flags = extra_flags or str(config.get("extra-flags", ""))
+                        legacy_profiles = config.get("profiles", [])
+                        if isinstance(legacy_profiles, list):
+                            profiles = [p for p in legacy_profiles if isinstance(p, dict) and p.get("recoll-config")]
+            except Exception:
+                pass
+
+        self.extra_flags = extra_flags
+        self.recoll_cmd = self._find_command(recoll_path_config, "recollq")
+        self.profiles = profiles
 
     def _find_command(self, config_path: str, command_name: str) -> Optional[str]:
         """Find command using configured path or shutil.which
