@@ -1,10 +1,13 @@
+import gzip
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional
+from urllib.parse import unquote
 
 from wox_plugin import (
     ActionContext,
@@ -174,7 +177,7 @@ class RecollSearchPlugin(Plugin):
 
             # Parse results
             results = []
-            parsed_results = self._parse_recoll_output(result.stdout, profile_name, config_path)
+            parsed_results = self._parse_recoll_output(result.stdout, profile_name, config_path, query=query)
             results.extend(parsed_results)
 
             return results
@@ -186,26 +189,115 @@ class RecollSearchPlugin(Plugin):
         except Exception as e:
             return [{"error": True, "profile": profile_name, "message": f"Error: {str(e)}"}]
 
-    def _finalize_recoll_record(self, current_result: dict[str, str], profile: str, config_path: str) -> dict[str, Any]:
+    def _read_annex_shadow(self, shadow_path: Optional[str], max_bytes: int = 65536) -> dict[str, str]:
+        """Read untruncated X-Annex-* headers and extracted body text from a shadow .txt(.gz) file."""
+        if not shadow_path or not os.path.isfile(shadow_path):
+            return {}
+        try:
+            if shadow_path.endswith(".gz"):
+                with gzip.open(shadow_path, "rt", encoding="utf-8", errors="replace") as f:
+                    raw = f.read(max_bytes)
+            else:
+                with open(shadow_path, "r", encoding="utf-8", errors="replace") as f:
+                    raw = f.read(max_bytes)
+        except Exception:
+            return {}
+
+        headers: dict[str, str] = {}
+        lines = raw.splitlines()
+        body_start = 0
+        for idx, line in enumerate(lines):
+            if not line.strip():
+                body_start = idx + 1
+                break
+            if ":" in line and line.startswith("X-Annex-"):
+                key, _, value = line.partition(":")
+                headers[key.strip()] = value.strip()
+                body_start = idx + 1
+            else:
+                body_start = idx
+                break
+
+        body = "\n".join(lines[body_start:]).strip()
+        return {
+            "key": headers.get("X-Annex-Key", ""),
+            "path": headers.get("X-Annex-Path", ""),
+            "status": headers.get("X-Annex-Status", ""),
+            "body": body,
+        }
+
+    def _build_snippet(self, text: str, query: str, max_len: int = 1200) -> str:
+        """Build a readable preview snippet centered around the first matching query term."""
+        cleaned = re.sub(r"[ \t]+", " ", text)
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+        if not cleaned or len(cleaned) <= max_len:
+            return cleaned
+
+        terms = [t for t in re.split(r"\s+", query.strip()) if len(t) >= 2 and not t.startswith("-")]
+        lower_text = cleaned.lower()
+        match_pos = -1
+        for term in terms:
+            pos = lower_text.find(term.lower())
+            if pos != -1:
+                match_pos = pos
+                break
+
+        if match_pos == -1 or match_pos < max_len // 3:
+            return cleaned[:max_len].rstrip() + "…"
+
+        start = max(0, match_pos - max_len // 4)
+        end = min(len(cleaned), start + max_len)
+        prefix = "…" if start > 0 else ""
+        suffix = "…" if end < len(cleaned) else ""
+        return f"{prefix}{cleaned[start:end].strip()}{suffix}"
+
+    def _strip_annex_headers_from_abstract(self, abstract: str) -> str:
+        """Remove X-Annex-* header metadata from a fallback recoll abstract string."""
+        if "X-Annex-" not in abstract:
+            return abstract
+        cleaned = re.sub(r"X-Annex-(?:Key|Path|Status|Tokens|Prev-Paths):[^\n]*", "", abstract)
+        cleaned = re.sub(r"\s+X-Annex\b.*$", "", cleaned)
+        return cleaned.strip()
+
+    def _finalize_recoll_record(
+        self,
+        current_result: dict[str, str],
+        profile: str,
+        config_path: str,
+        query: str = "",
+    ) -> dict[str, Any]:
         url = current_result.get("url", "")
         filename = current_result.get("filename", "")
         title = current_result.get("title", "")
         abstract = current_result.get("abstract", "")
         mimetype = current_result.get("mimetype") or current_result.get("mtype", "")
+        annex_rel_path = ""
+        annex_archived = False
 
         # Resolve Annex shadow mirror paths back to real ~/annex/<rel_path>
-        if "/annex-recoll/shadow/" in url and "X-Annex-Path:" in abstract:
-            marker = "X-Annex-Path:"
-            after = abstract.split(marker, 1)[1].strip()
-            for stop_token in (" X-Annex-Status:", " X-Annex-Prev-Paths:", " X-Annex-Key:", "\n"):
-                if stop_token in after:
-                    after = after.split(stop_token, 1)[0].strip()
-            if after:
-                real_path = os.path.expanduser(os.path.join("~/annex", after))
+        if "/annex-recoll/shadow/" in url:
+            shadow_path = self._get_file_path(url)
+            shadow = self._read_annex_shadow(shadow_path)
+            rel_path = shadow.get("path", "")
+
+            if not rel_path and "X-Annex-Path:" in abstract:
+                after = abstract.split("X-Annex-Path:", 1)[1].strip()
+                rel_path = re.split(r"\s+X-Annex(?:-|\b)|\n", after, maxsplit=1)[0].strip()
+
+            if rel_path:
+                annex_root = os.path.expanduser(os.environ.get("ANNEX_ROOT", "~/annex"))
+                real_path = os.path.join(annex_root, rel_path)
                 url = f"file://{real_path}"
-                filename = os.path.basename(after)
-                if not title:
-                    title = after
+                filename = os.path.basename(rel_path)
+                title = filename
+                annex_rel_path = rel_path
+                annex_archived = os.path.lexists(real_path) and not os.path.exists(real_path)
+
+            body = shadow.get("body", "")
+            if body:
+                abstract = self._build_snippet(body, query)
+            else:
+                abstract = self._strip_annex_headers_from_abstract(abstract)
 
         return {
             "error": False,
@@ -219,9 +311,17 @@ class RecollSearchPlugin(Plugin):
             "fmtime": current_result.get("fmtime", ""),
             "mimetype": mimetype,
             "abstract": abstract,
+            "annex_rel_path": annex_rel_path,
+            "annex_archived": annex_archived,
         }
 
-    def _parse_recoll_output(self, output: str, profile: str, config_path: str) -> list[dict[str, Any]]:
+    def _parse_recoll_output(
+        self,
+        output: str,
+        profile: str,
+        config_path: str,
+        query: str = "",
+    ) -> list[dict[str, Any]]:
         """Parse recollq -m output (header line followed by field = value lines)."""
         results = []
         current_result: dict[str, str] = {}
@@ -231,13 +331,13 @@ class RecollSearchPlugin(Plugin):
 
             if not line:
                 if current_result:
-                    results.append(self._finalize_recoll_record(current_result, profile, config_path))
+                    results.append(self._finalize_recoll_record(current_result, profile, config_path, query))
                     current_result = {}
                 continue
 
             if "\t[" in raw_line and " = " not in line:
                 if current_result:
-                    results.append(self._finalize_recoll_record(current_result, profile, config_path))
+                    results.append(self._finalize_recoll_record(current_result, profile, config_path, query))
                     current_result = {}
                 parts = raw_line.split("\t")
                 if len(parts) >= 2:
@@ -256,25 +356,36 @@ class RecollSearchPlugin(Plugin):
                 current_result[field.strip()] = value.strip()
 
         if current_result:
-            results.append(self._finalize_recoll_record(current_result, profile, config_path))
+            results.append(self._finalize_recoll_record(current_result, profile, config_path, query))
 
         return results
 
     def _get_file_path(self, url: str) -> Optional[str]:
-        """Extract file path from Recoll URL
-
-        Args:
-            url: Recoll URL (typically file:///path/to/file)
-
-        Returns:
-            File path or None if invalid
-        """
+        """Extract percent-decoded local file path from Recoll URL."""
         if url.startswith("file://"):
-            return url[7:]  # Remove "file://" prefix
-        return url
+            return unquote(url[7:])
+        return unquote(url)
+
+    def _fetch_archived_annex_file(self, file_path: str) -> bool:
+        """Fetch an archived git-annex symlink target on demand."""
+        annex_root = os.path.realpath(os.path.expanduser(os.environ.get("ANNEX_ROOT", "~/annex")))
+        parent_real = os.path.realpath(os.path.dirname(file_path))
+        if not (parent_real == annex_root or parent_real.startswith(annex_root + os.sep)):
+            return False
+        rel_path = os.path.relpath(os.path.join(parent_real, os.path.basename(file_path)), annex_root)
+        try:
+            res = subprocess.run(
+                ["git", "-C", annex_root, "annex", "get", "--", rel_path],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            return res.returncode == 0 and os.path.exists(file_path)
+        except Exception:
+            return False
 
     async def open_path_action(self, ctx: Context, action_context: ActionContext) -> None:
-        """Open the document file"""
+        """Open the document file (auto-fetching archived git-annex symlinks)."""
         url = action_context.context_data.get("url", "")
 
         if not url:
@@ -284,9 +395,19 @@ class RecollSearchPlugin(Plugin):
         try:
             file_path = self._get_file_path(url)
 
-            if not file_path or not os.path.exists(file_path):
+            if not file_path:
                 await self.api.notify(ctx, f"Error: File not found: {file_path}")
                 return
+
+            if not os.path.exists(file_path):
+                if os.path.lexists(file_path):
+                    await self.api.notify(ctx, f"Fetching from git-annex: {os.path.basename(file_path)}...")
+                    if not self._fetch_archived_annex_file(file_path):
+                        await self.api.notify(ctx, f"Error: Could not fetch archived annex file: {file_path}")
+                        return
+                else:
+                    await self.api.notify(ctx, f"Error: File not found: {file_path}")
+                    return
 
             # Open with default application
             system = platform.system()
@@ -299,6 +420,33 @@ class RecollSearchPlugin(Plugin):
 
         except Exception as e:
             await self.api.notify(ctx, f"Error opening file: {str(e)}")
+
+    async def open_folder_action(self, ctx: Context, action_context: ActionContext) -> None:
+        """Reveal the file or open its containing folder."""
+        url = action_context.context_data.get("url", "")
+        if not url:
+            await self.api.notify(ctx, "Error: Missing file URL")
+            return
+
+        try:
+            file_path = self._get_file_path(url)
+            folder = os.path.dirname(file_path) if file_path else ""
+            if not folder or not os.path.isdir(folder):
+                await self.api.notify(ctx, f"Error: Folder not found: {folder}")
+                return
+
+            system = platform.system()
+            if system == "Darwin":
+                if file_path and os.path.lexists(file_path):
+                    subprocess.Popen(["open", "-R", file_path])
+                else:
+                    subprocess.Popen(["open", folder])
+            elif system == "Linux":
+                subprocess.Popen(["xdg-open", folder])
+            elif system == "Windows":
+                os.startfile(folder)  # type: ignore[attr-defined]
+        except Exception as e:
+            await self.api.notify(ctx, f"Error opening folder: {str(e)}")
 
     async def copy_path_action(self, ctx: Context, action_context: ActionContext) -> None:
         """Copy the file path to clipboard"""
@@ -404,12 +552,21 @@ class RecollSearchPlugin(Plugin):
 
                 title = f"[{profile}] {title_text}"
 
+                annex_rel_path = item.get("annex_rel_path", "")
+                annex_archived = bool(item.get("annex_archived", False))
+
                 subtitle_parts = []
+                if annex_rel_path:
+                    rel_dir = os.path.dirname(annex_rel_path)
+                    if rel_dir:
+                        subtitle_parts.append(rel_dir)
+                    if annex_archived:
+                        subtitle_parts.append("[Archived]")
                 if author:
                     subtitle_parts.append(f"Author: {author}")
                 if mtime:
                     subtitle_parts.append(f"Modified: {mtime}")
-                if mimetype:
+                if mimetype and not annex_rel_path:
                     subtitle_parts.append(f"Type: {mimetype}")
 
                 sub_title = " | ".join(subtitle_parts) if subtitle_parts else item["filename"]
@@ -428,22 +585,34 @@ class RecollSearchPlugin(Plugin):
                         action=self.copy_path_action,
                         context_data=action_context_data,
                     ),
+                    ResultAction(
+                        name="Reveal in folder",
+                        action=self.open_folder_action,
+                        context_data=action_context_data,
+                    ),
                 ]
 
                 # Build preview properties
+                resolved_path = self._get_file_path(url) or url
                 preview_properties = {
                     "Profile": profile,
-                    "File": self._get_file_path(url) or url,
+                    "File": annex_rel_path or resolved_path,
                 }
+                if annex_rel_path:
+                    preview_properties["Storage"] = "Archived (git annex get on open)" if annex_archived else "Local"
                 if author:
                     preview_properties["Author"] = author
                 if mtime:
                     preview_properties["Modified"] = mtime
-                if mimetype:
+                if mimetype and not annex_rel_path:
                     preview_properties["MIME Type"] = mimetype
 
                 # Create preview
-                preview_data = abstract if abstract else f"File: {self._get_file_path(url) or url}"
+                if annex_rel_path:
+                    header = f"Path: {annex_rel_path}\n"
+                    preview_data = f"{header}\n{abstract}" if abstract else f"{header}\n(메타데이터 전용 인덱스)"
+                else:
+                    preview_data = abstract if abstract else f"File: {resolved_path}"
                 preview = WoxPreview(
                     preview_type=WoxPreviewType.TEXT,
                     preview_data=preview_data,

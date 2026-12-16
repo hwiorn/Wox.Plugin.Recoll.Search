@@ -62,6 +62,85 @@ class TestRecollSearchPlugin(unittest.IsolatedAsyncioTestCase):
             await self.plugin.open_path_action(ctx, action_ctx)
             mock_open.assert_called_once_with(["open", "/tmp/sample.pdf"])
 
+    async def test_annex_shadow_reads_untruncated_path_and_body_preview(self) -> None:
+        import gzip
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            annex_root = os.path.join(tmpdir, "annex")
+            rel_path = "PROJECT/2026_11_RAP/261111_도메인평가_운영Copilot_v1.0_요약본.pptx"
+            real_file = os.path.join(annex_root, rel_path)
+            os.makedirs(os.path.dirname(real_file), exist_ok=True)
+            with open(real_file, "w", encoding="utf-8") as f:
+                f.write("dummy")
+
+            shadow_dir = os.path.join(tmpdir, "annex-recoll", "shadow", "59")
+            os.makedirs(shadow_dir, exist_ok=True)
+            shadow_file = os.path.join(shadow_dir, "SHA256E-s123--abc.pptx.txt.gz")
+            with gzip.open(shadow_file, "wt", encoding="utf-8") as gz:
+                gz.write(
+                    f"X-Annex-Key: SHA256E-s123--abc.pptx\n"
+                    f"X-Annex-Path: {rel_path}\n"
+                    f"X-Annex-Status: fulltext\n"
+                    f"X-Annex-Tokens: PROJECT RAP pptx\n\n"
+                    f"RAPEECH TFT 3차 회의 요약본: 도메인 평가와 운영 Copilot 핵심 내용입니다.\n"
+                )
+
+            # Recoll truncates abstract mid-path!
+            recoll_stdout = (
+                f"text/plain\t[file://{shadow_file}]\t[SHA256E-s123--abc.pptx.txt.gz]\t1000\tbytes\n"
+                f"url = file://{shadow_file}\n"
+                f"filename = SHA256E-s123--abc.pptx.txt.gz\n"
+                f"abstract = X-Annex-Key: SHA256E-s123--abc.pptx X-Annex-Path: PROJECT/2026_11_RAP/261111_도메인평가\n"
+            )
+            fake_proc = MagicMock(returncode=0, stdout=recoll_stdout, stderr="")
+            query = MagicMock(spec=Query)
+            query.search = "Copilot"
+
+            self.plugin.profiles = [{"profile": "Default", "recoll-config": tmpdir}]
+            with (
+                patch.dict(os.environ, {"ANNEX_ROOT": annex_root}),
+                patch("src.main.subprocess.run", return_value=fake_proc),
+            ):
+                results = await self.plugin.query(Context.new(), query)
+
+            self.assertEqual(len(results), 1)
+            res = results[0]
+            self.assertEqual(res.title, "[Default] 261111_도메인평가_운영Copilot_v1.0_요약본.pptx")
+            self.assertEqual(res.actions[0].context_data["url"], f"file://{real_file}")
+            self.assertIn("도메인 평가와 운영 Copilot", res.preview.preview_data)
+            self.assertNotIn("X-Annex-Key:", res.preview.preview_data)
+
+    async def test_open_path_auto_fetches_archived_annex_symlink(self) -> None:
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            annex_root = os.path.join(tmpdir, "annex")
+            os.makedirs(annex_root, exist_ok=True)
+            archived_link = os.path.join(annex_root, "doc.pdf")
+            os.symlink(".git/annex/objects/missing-target", archived_link)
+
+            ctx = Context.new()
+            action_ctx = ActionContext(result_id="", result_action_id="", context_data={"url": f"file://{archived_link}"})
+
+            def fake_annex_get(*_args: object, **_kwargs: object) -> MagicMock:
+                os.unlink(archived_link)
+                with open(archived_link, "w", encoding="utf-8") as f:
+                    f.write("fetched")
+                return MagicMock(returncode=0, stdout="", stderr="")
+
+            with (
+                patch.dict(os.environ, {"ANNEX_ROOT": annex_root}),
+                patch("src.main.subprocess.run", side_effect=fake_annex_get) as mock_get,
+                patch("src.main.platform.system", return_value="Darwin"),
+                patch("src.main.subprocess.Popen") as mock_open,
+            ):
+                await self.plugin.open_path_action(ctx, action_ctx)
+                mock_get.assert_called_once()
+                mock_open.assert_called_once_with(["open", archived_link])
+
 
 if __name__ == "__main__":
     unittest.main()
