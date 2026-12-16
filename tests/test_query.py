@@ -48,7 +48,7 @@ class TestRecollSearchPlugin(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(results), 1)
         result = results[0]
-        self.assertEqual(result.title, "[Default] Sample Document")
+        self.assertEqual(result.title, "[Default] sample.pdf — Sample Document")
         self.assertEqual(result.actions[0].context_data, {"url": "file:///tmp/sample.pdf"})
         self.assertEqual(result.actions[1].context_data, {"url": "file:///tmp/sample.pdf"})
 
@@ -140,6 +140,20 @@ class TestRecollSearchPlugin(unittest.IsolatedAsyncioTestCase):
                 await self.plugin.open_path_action(ctx, action_ctx)
                 mock_get.assert_called_once()
                 mock_open.assert_called_once_with(["open", archived_link])
+
+    async def test_display_title_strips_full_path_and_compacts_long_dir(self) -> None:
+        self.assertEqual(
+            self.plugin._format_display_title(
+                "PROJECT/2026_11_RAP/261112_TF/report.pptx",
+                "report.pptx",
+                "/Users/gglee/annex/PROJECT/2026_11_RAP/261112_TF/report.pptx",
+            ),
+            "report.pptx",
+        )
+        compact = self.plugin._compact_dir(
+            "PROJECT/2026_11_RAP_AGENTIC_AI_맞춤_제품_수행안_기획_TFT/261112_TF_3차회의_도메인평가"
+        )
+        self.assertEqual(compact, "PROJECT/…/261112_TF_3차회의_도메인평가")
 
 
 if __name__ == "__main__":

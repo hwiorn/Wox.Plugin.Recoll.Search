@@ -360,6 +360,39 @@ class RecollSearchPlugin(Plugin):
 
         return results
 
+    def _format_display_title(self, title: str, filename: str, file_path: str) -> str:
+        """Ensure Wox title always surfaces the actual filename instead of a long full path."""
+        clean_filename = os.path.basename(filename) if filename else ""
+        if not clean_filename and file_path:
+            clean_filename = os.path.basename(file_path)
+
+        clean_title = (title or "").strip()
+        if clean_title.startswith("file://") or "/" in clean_title or "\\" in clean_title:
+            clean_title = os.path.basename(unquote(clean_title))
+
+        if not clean_title or clean_title.startswith("SHA256E-"):
+            return clean_filename or "Untitled"
+
+        if clean_filename and clean_title != clean_filename and not clean_filename.startswith("SHA256E-"):
+            if clean_filename.lower().startswith(clean_title.lower()):
+                return clean_filename
+            return f"{clean_filename} — {clean_title}"
+
+        return clean_title
+
+    def _compact_dir(self, dir_path: str, max_len: int = 56) -> str:
+        """Compact long directory paths so subtitle metadata remains visible in Wox."""
+        if not dir_path or len(dir_path) <= max_len:
+            return dir_path
+        parts = [p for p in dir_path.split("/") if p]
+        if len(parts) >= 3:
+            compact = f"{parts[0]}/…/{parts[-1]}"
+            if len(compact) <= max_len:
+                return compact
+        head = max_len // 3
+        tail = max_len - head - 1
+        return f"{dir_path[:head]}…{dir_path[-tail:]}"
+
     def _get_file_path(self, url: str) -> Optional[str]:
         """Extract percent-decoded local file path from Recoll URL."""
         if url.startswith("file://"):
@@ -543,12 +576,13 @@ class RecollSearchPlugin(Plugin):
             else:
                 # Format result
                 profile = item["profile"]
-                title_text = item["title"] or item["filename"] or "Untitled"
                 author = item["author"]
                 mtime = item["fmtime"] or item["mtime"]
                 mimetype = item["mimetype"]
                 abstract = item["abstract"]
                 url = item["url"]
+                resolved_path = self._get_file_path(url) or url
+                title_text = self._format_display_title(item["title"], item["filename"], resolved_path)
 
                 title = f"[{profile}] {title_text}"
 
@@ -557,11 +591,15 @@ class RecollSearchPlugin(Plugin):
 
                 subtitle_parts = []
                 if annex_rel_path:
-                    rel_dir = os.path.dirname(annex_rel_path)
+                    rel_dir = self._compact_dir(os.path.dirname(annex_rel_path))
                     if rel_dir:
                         subtitle_parts.append(rel_dir)
                     if annex_archived:
                         subtitle_parts.append("[Archived]")
+                else:
+                    parent_dir = self._compact_dir(os.path.dirname(resolved_path).replace(os.path.expanduser("~"), "~", 1))
+                    if parent_dir:
+                        subtitle_parts.append(parent_dir)
                 if author:
                     subtitle_parts.append(f"Author: {author}")
                 if mtime:
@@ -593,7 +631,6 @@ class RecollSearchPlugin(Plugin):
                 ]
 
                 # Build preview properties
-                resolved_path = self._get_file_path(url) or url
                 preview_properties = {
                     "Profile": profile,
                     "File": annex_rel_path or resolved_path,
