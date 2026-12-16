@@ -155,32 +155,72 @@ class TestRecollSearchPlugin(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(compact, "PROJECT/…/261112_TF_3차회의_도메인평가")
 
-    async def test_multi_profile_results_interleave_so_annex_is_never_starved(self) -> None:
+    async def test_multi_profile_results_sort_by_highest_relevancy_and_body(self) -> None:
         self.plugin.profiles = [
             {"profile": "System", "recoll-config": "/tmp/sys"},
             {"profile": "Annex", "recoll-config": "/tmp/annex"},
         ]
-        self.plugin.max_lines = 6
+        self.plugin.max_lines = 40
 
-        def fake_search(profile: dict[str, str], _query: str, limit: int) -> list[dict[str, object]]:
-            name = profile["profile"]
+        def fake_search(profile: dict[str, str], _query: str, _limit: int) -> list[dict[str, object]]:
+            if profile["profile"] == "System":
+                return [
+                    {
+                        "error": False,
+                        "profile": "System",
+                        "config_path": "/tmp/sys",
+                        "url": "file:///tmp/sys-low.txt",
+                        "filename": "sys-low.txt",
+                        "title": "sys-low.txt",
+                        "author": "",
+                        "mtime": "100",
+                        "fmtime": "100",
+                        "mtime_int": 100,
+                        "relevancy": 70.0,
+                        "rank_index": 0,
+                        "mimetype": "text/plain",
+                        "abstract": "system text",
+                        "annex_rel_path": "",
+                        "annex_archived": False,
+                    }
+                ]
             return [
                 {
                     "error": False,
-                    "profile": name,
-                    "config_path": profile["recoll-config"],
-                    "url": f"file:///tmp/{name}-{i}.txt",
-                    "filename": f"{name}-{i}.txt",
-                    "title": f"{name}-{i}.txt",
+                    "profile": "Annex",
+                    "config_path": "/tmp/annex",
+                    "url": "file:///tmp/annex-meta.svg",
+                    "filename": "annex-meta.svg",
+                    "title": "annex-meta.svg",
                     "author": "",
-                    "mtime": "",
-                    "fmtime": "",
+                    "mtime": "200",
+                    "fmtime": "200",
+                    "mtime_int": 200,
+                    "relevancy": 100.0,
+                    "rank_index": 0,
                     "mimetype": "text/plain",
-                    "abstract": f"body {name} {i}",
-                    "annex_rel_path": "",
+                    "abstract": "",
+                    "annex_rel_path": "RESOURCE/annex-meta.svg",
                     "annex_archived": False,
-                }
-                for i in range(limit)
+                },
+                {
+                    "error": False,
+                    "profile": "Annex",
+                    "config_path": "/tmp/annex",
+                    "url": "file:///tmp/annex-doc.pptx",
+                    "filename": "annex-doc.pptx",
+                    "title": "annex-doc.pptx",
+                    "author": "",
+                    "mtime": "150",
+                    "fmtime": "150",
+                    "mtime_int": 150,
+                    "relevancy": 100.0,
+                    "rank_index": 1,
+                    "mimetype": "text/plain",
+                    "abstract": "실제 발표자료 본문",
+                    "annex_rel_path": "PROJECT/annex-doc.pptx",
+                    "annex_archived": False,
+                },
             ]
 
         query = MagicMock(spec=Query)
@@ -189,16 +229,13 @@ class TestRecollSearchPlugin(unittest.IsolatedAsyncioTestCase):
             results = await self.plugin.query(Context.new(), query)
 
         titles = [r.title for r in results]
-        self.assertEqual(len(titles), 6)
+        # Highest relevancy first; on tie (100%), document with fulltext body ranks above metadata-only
         self.assertEqual(
             titles,
             [
-                "[System] System-0.txt",
-                "[Annex] Annex-0.txt",
-                "[System] System-1.txt",
-                "[Annex] Annex-1.txt",
-                "[System] System-2.txt",
-                "[Annex] Annex-2.txt",
+                "[Annex] annex-doc.pptx",
+                "[Annex] annex-meta.svg",
+                "[System] sys-low.txt",
             ],
         )
 

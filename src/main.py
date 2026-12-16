@@ -39,7 +39,7 @@ class RecollSearchPlugin(Plugin):
         self.profiles = []
         self.recoll_cmd = None
         self.extra_flags = ""
-        self.max_lines = 20
+        self.max_lines = 40
 
         await self._load_settings(ctx)
 
@@ -232,7 +232,7 @@ class RecollSearchPlugin(Plugin):
             "body": body,
         }
 
-    def _build_snippet(self, text: str, query: str, max_len: int = 1200) -> str:
+    def _build_snippet(self, text: str, query: str, max_len: int = 4000) -> str:
         """Build a readable preview snippet centered around the first matching query term."""
         cleaned = re.sub(r"[ \t]+", " ", text)
         cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
@@ -265,20 +265,80 @@ class RecollSearchPlugin(Plugin):
         cleaned = re.sub(r"\s+X-Annex\b.*$", "", cleaned)
         return cleaned.strip()
 
+    _TEXT_FALLBACK_EXTS = frozenset(
+        {
+            ".txt",
+            ".md",
+            ".org",
+            ".json",
+            ".yaml",
+            ".yml",
+            ".toml",
+            ".csv",
+            ".log",
+            ".py",
+            ".rb",
+            ".sh",
+            ".el",
+            ".js",
+            ".ts",
+            ".html",
+            ".xml",
+            ".sql",
+            ".tex",
+            ".rst",
+        }
+    )
+    _IMAGE_PREVIEW_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
+
+    def _read_local_text_fallback(self, file_path: str, max_bytes: int = 65536) -> str:
+        """Read local plain-text file content when shadow index was metadata-only."""
+        if not file_path or not os.path.isfile(file_path):
+            return ""
+        ext = os.path.splitext(file_path)[1].lower()
+        if ext not in self._TEXT_FALLBACK_EXTS:
+            return ""
+        try:
+            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+                return f.read(max_bytes).strip()
+        except Exception:
+            return ""
+
+    def _parse_relevancy(self, raw_rating: str) -> float:
+        """Parse Recoll relevancyrating (e.g. '100%', '84.5%') to float."""
+        if not raw_rating:
+            return 0.0
+        m = re.search(r"([0-9]+(?:\.[0-9]+)?)", raw_rating)
+        return float(m.group(1)) if m else 0.0
+
+    def _parse_mtime_int(self, raw_mtime: str) -> int:
+        """Parse Recoll mtime/fmtime numeric timestamp string to int."""
+        if not raw_mtime:
+            return 0
+        try:
+            return int(raw_mtime.strip())
+        except ValueError:
+            return 0
+
     def _finalize_recoll_record(
         self,
         current_result: dict[str, str],
         profile: str,
         config_path: str,
         query: str = "",
+        rank_index: int = 0,
     ) -> dict[str, Any]:
         url = current_result.get("url", "")
         filename = current_result.get("filename", "")
         title = current_result.get("title", "")
         abstract = current_result.get("abstract", "")
         mimetype = current_result.get("mimetype") or current_result.get("mtype", "")
+        relevancy = self._parse_relevancy(current_result.get("relevancyrating", ""))
+        mtime_raw = current_result.get("fmtime") or current_result.get("mtime", "")
+        mtime_int = self._parse_mtime_int(mtime_raw)
         annex_rel_path = ""
         annex_archived = False
+        real_path = ""
 
         # Resolve Annex shadow mirror paths back to real ~/annex/<rel_path>
         if "/annex-recoll/shadow/" in url:
@@ -300,6 +360,9 @@ class RecollSearchPlugin(Plugin):
                 annex_archived = os.path.lexists(real_path) and not os.path.exists(real_path)
 
             body = shadow.get("body", "")
+            if not body and real_path and os.path.isfile(real_path):
+                body = self._read_local_text_fallback(real_path)
+
             if body:
                 abstract = self._build_snippet(body, query)
             else:
@@ -315,6 +378,9 @@ class RecollSearchPlugin(Plugin):
             "author": current_result.get("author", ""),
             "mtime": current_result.get("mtime", ""),
             "fmtime": current_result.get("fmtime", ""),
+            "mtime_int": mtime_int,
+            "relevancy": relevancy,
+            "rank_index": rank_index,
             "mimetype": mimetype,
             "abstract": abstract,
             "annex_rel_path": annex_rel_path,
@@ -337,13 +403,13 @@ class RecollSearchPlugin(Plugin):
 
             if not line:
                 if current_result:
-                    results.append(self._finalize_recoll_record(current_result, profile, config_path, query))
+                    results.append(self._finalize_recoll_record(current_result, profile, config_path, query, len(results)))
                     current_result = {}
                 continue
 
             if "\t[" in raw_line and " = " not in line:
                 if current_result:
-                    results.append(self._finalize_recoll_record(current_result, profile, config_path, query))
+                    results.append(self._finalize_recoll_record(current_result, profile, config_path, query, len(results)))
                     current_result = {}
                 parts = raw_line.split("\t")
                 if len(parts) >= 2:
@@ -362,7 +428,7 @@ class RecollSearchPlugin(Plugin):
                 current_result[field.strip()] = value.strip()
 
         if current_result:
-            results.append(self._finalize_recoll_record(current_result, profile, config_path, query))
+            results.append(self._finalize_recoll_record(current_result, profile, config_path, query, len(results)))
 
         return results
 
@@ -553,26 +619,28 @@ class RecollSearchPlugin(Plugin):
             )
             return results
 
-        # Search in parallel for all profiles, then interleave round-robin so no profile starves another
+        # Search in parallel for all profiles, then rank globally by relevance (highest rank first)
         per_profile_limit = self.max_lines
-        buckets: list[list[dict[str, Any]]] = [[] for _ in self.profiles]
+        all_results: list[dict[str, Any]] = []
 
         with ThreadPoolExecutor(max_workers=len(self.profiles)) as executor:
             futures = {
-                executor.submit(self._search_recoll, profile, search_term, per_profile_limit): idx
-                for idx, profile in enumerate(self.profiles)
+                executor.submit(self._search_recoll, profile, search_term, per_profile_limit): profile
+                for profile in self.profiles
             }
 
             for future in as_completed(futures):
-                idx = futures[future]
-                buckets[idx] = future.result()
+                all_results.extend(future.result())
 
-        all_results: list[dict[str, Any]] = []
-        max_bucket = max((len(b) for b in buckets), default=0)
-        for row_idx in range(max_bucket):
-            for bucket in buckets:
-                if row_idx < len(bucket):
-                    all_results.append(bucket[row_idx])
+        all_results.sort(
+            key=lambda item: (
+                1 if item.get("error") else 0,
+                -float(item.get("relevancy", 0.0)),
+                0 if item.get("abstract") else 1,
+                -int(item.get("mtime_int", 0)),
+                int(item.get("rank_index", 0)),
+            )
+        )
 
         # Process results
         for item in all_results[: self.max_lines]:
@@ -658,17 +726,25 @@ class RecollSearchPlugin(Plugin):
                 if mimetype and not annex_rel_path:
                     preview_properties["MIME Type"] = mimetype
 
-                # Create preview
-                if annex_rel_path:
-                    header = f"Path: {annex_rel_path}\n"
-                    preview_data = f"{header}\n{abstract}" if abstract else f"{header}\n(메타데이터 전용 인덱스)"
+                # Create preview (image preview for local image files, clean text body otherwise)
+                ext = os.path.splitext(resolved_path)[1].lower()
+                if ext in self._IMAGE_PREVIEW_EXTS and os.path.isfile(resolved_path) and not abstract:
+                    preview = WoxPreview(
+                        preview_type=WoxPreviewType.IMAGE,
+                        preview_data=resolved_path,
+                        preview_properties=preview_properties,
+                    )
                 else:
-                    preview_data = abstract if abstract else f"File: {resolved_path}"
-                preview = WoxPreview(
-                    preview_type=WoxPreviewType.TEXT,
-                    preview_data=preview_data,
-                    preview_properties=preview_properties,
-                )
+                    if annex_rel_path:
+                        header = f"Path: {annex_rel_path}\n"
+                        preview_data = f"{header}\n{abstract}" if abstract else f"{header}\n(메타데이터 전용 인덱스)"
+                    else:
+                        preview_data = abstract if abstract else f"File: {resolved_path}"
+                    preview = WoxPreview(
+                        preview_type=WoxPreviewType.TEXT,
+                        preview_data=preview_data,
+                        preview_properties=preview_properties,
+                    )
 
                 # Create result
                 result = Result(
