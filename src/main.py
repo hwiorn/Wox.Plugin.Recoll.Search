@@ -39,7 +39,7 @@ class RecollSearchPlugin(Plugin):
         self.profiles = []
         self.recoll_cmd = None
         self.extra_flags = ""
-        self.max_lines = 10
+        self.max_lines = 20
 
         await self._load_settings(ctx)
 
@@ -115,11 +115,17 @@ class RecollSearchPlugin(Plugin):
         if config_path and config_path.strip():
             expanded_path = os.path.expanduser(os.path.expandvars(config_path))
             if os.path.isfile(expanded_path) and os.access(expanded_path, os.X_OK):
-                return expanded_path
+                return os.path.realpath(expanded_path)
+
+        # On macOS, prefer the real app bundle binary before PATH symlinks so Recoll finds Resources/
+        if platform.system() == "Darwin":
+            mac_bin = f"/Applications/Recoll.app/Contents/MacOS/{command_name}"
+            if os.path.isfile(mac_bin) and os.access(mac_bin, os.X_OK):
+                return mac_bin
 
         found = shutil.which(command_name)
         if found:
-            return found
+            return os.path.realpath(found)
 
         for candidate in (
             f"/Applications/Recoll.app/Contents/MacOS/{command_name}",
@@ -129,7 +135,7 @@ class RecollSearchPlugin(Plugin):
             os.path.expanduser(f"~/.local/bin/{command_name}"),
         ):
             if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                return candidate
+                return os.path.realpath(candidate)
         return None
 
     def _expand_path(self, path: str) -> str:
@@ -547,18 +553,26 @@ class RecollSearchPlugin(Plugin):
             )
             return results
 
-        # Calculate per-profile limit
+        # Search in parallel for all profiles, then interleave round-robin so no profile starves another
         per_profile_limit = self.max_lines
-
-        # Search in parallel for all profiles
-        all_results = []
+        buckets: list[list[dict[str, Any]]] = [[] for _ in self.profiles]
 
         with ThreadPoolExecutor(max_workers=len(self.profiles)) as executor:
-            futures = {executor.submit(self._search_recoll, profile, search_term, per_profile_limit): profile for profile in self.profiles}
+            futures = {
+                executor.submit(self._search_recoll, profile, search_term, per_profile_limit): idx
+                for idx, profile in enumerate(self.profiles)
+            }
 
             for future in as_completed(futures):
-                profile_results = future.result()
-                all_results.extend(profile_results)
+                idx = futures[future]
+                buckets[idx] = future.result()
+
+        all_results: list[dict[str, Any]] = []
+        max_bucket = max((len(b) for b in buckets), default=0)
+        for row_idx in range(max_bucket):
+            for bucket in buckets:
+                if row_idx < len(bucket):
+                    all_results.append(bucket[row_idx])
 
         # Process results
         for item in all_results[: self.max_lines]:

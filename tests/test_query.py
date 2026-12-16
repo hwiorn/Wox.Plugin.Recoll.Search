@@ -155,6 +155,53 @@ class TestRecollSearchPlugin(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(compact, "PROJECT/…/261112_TF_3차회의_도메인평가")
 
+    async def test_multi_profile_results_interleave_so_annex_is_never_starved(self) -> None:
+        self.plugin.profiles = [
+            {"profile": "System", "recoll-config": "/tmp/sys"},
+            {"profile": "Annex", "recoll-config": "/tmp/annex"},
+        ]
+        self.plugin.max_lines = 6
+
+        def fake_search(profile: dict[str, str], _query: str, limit: int) -> list[dict[str, object]]:
+            name = profile["profile"]
+            return [
+                {
+                    "error": False,
+                    "profile": name,
+                    "config_path": profile["recoll-config"],
+                    "url": f"file:///tmp/{name}-{i}.txt",
+                    "filename": f"{name}-{i}.txt",
+                    "title": f"{name}-{i}.txt",
+                    "author": "",
+                    "mtime": "",
+                    "fmtime": "",
+                    "mimetype": "text/plain",
+                    "abstract": f"body {name} {i}",
+                    "annex_rel_path": "",
+                    "annex_archived": False,
+                }
+                for i in range(limit)
+            ]
+
+        query = MagicMock(spec=Query)
+        query.search = "rapeech"
+        with patch.object(self.plugin, "_search_recoll", side_effect=fake_search):
+            results = await self.plugin.query(Context.new(), query)
+
+        titles = [r.title for r in results]
+        self.assertEqual(len(titles), 6)
+        self.assertEqual(
+            titles,
+            [
+                "[System] System-0.txt",
+                "[Annex] Annex-0.txt",
+                "[System] System-1.txt",
+                "[Annex] Annex-1.txt",
+                "[System] System-2.txt",
+                "[Annex] Annex-2.txt",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
