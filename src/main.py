@@ -284,12 +284,48 @@ class RecollSearchPlugin(Plugin):
             ".ts",
             ".html",
             ".xml",
+            ".svg",
             ".sql",
             ".tex",
             ".rst",
         }
     )
     _IMAGE_PREVIEW_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
+    _NOISE_PATH_MARKERS = (
+        "/.config/",
+        "/.gemini/",
+        "/.claude/",
+        "/.codex/",
+        "/.cache/",
+        "/.local/share/",
+        "/.local/state/",
+    )
+    _NOISE_FILENAMES = frozenset({"history", "saveplace", ".emacs.desktop", "recentf.eld"})
+
+    def _compute_result_score(self, item: dict[str, Any], query: str) -> float:
+        if item.get("error"):
+            return 0.0
+        base = float(item.get("relevancy", 0.0))
+        if base <= 0.0:
+            base = max(10.0, 80.0 - int(item.get("rank_index", 0)) * 2.0)
+
+        url = str(item.get("url", ""))
+        resolved = self._get_file_path(url) or url
+        fname = os.path.basename(resolved).lower()
+        title_l = str(item.get("title", "")).lower()
+        terms = [t.lower() for t in re.split(r"\s+", query.strip()) if len(t) >= 2 and not t.startswith("-")]
+        if terms and all(t in fname or t in title_l for t in terms):
+            base += 25.0
+        elif terms and any(t in fname or t in title_l for t in terms):
+            base += 10.0
+
+        if item.get("abstract"):
+            base += 8.0
+
+        if any(m in resolved for m in self._NOISE_PATH_MARKERS) or fname in self._NOISE_FILENAMES or fname.endswith(".eld"):
+            base -= 60.0
+
+        return round(max(1.0, base), 2)
 
     def _read_local_text_fallback(self, file_path: str, max_bytes: int = 65536) -> str:
         """Read local plain-text file content when shadow index was metadata-only."""
@@ -632,9 +668,13 @@ class RecollSearchPlugin(Plugin):
             for future in as_completed(futures):
                 all_results.extend(future.result())
 
+        for item in all_results:
+            item["computed_score"] = self._compute_result_score(item, search_term)
+
         all_results.sort(
             key=lambda item: (
                 1 if item.get("error") else 0,
+                -float(item.get("computed_score", 0.0)),
                 -float(item.get("relevancy", 0.0)),
                 0 if item.get("abstract") else 1,
                 -int(item.get("mtime_int", 0)),
@@ -643,7 +683,7 @@ class RecollSearchPlugin(Plugin):
         )
 
         # Process results
-        for item in all_results[: self.max_lines]:
+        for rank_idx, item in enumerate(all_results[: self.max_lines]):
             if item.get("error"):
                 results.append(
                     Result(
@@ -728,16 +768,26 @@ class RecollSearchPlugin(Plugin):
 
                 # Create preview (image preview for local image files, clean text body otherwise)
                 ext = os.path.splitext(resolved_path)[1].lower()
-                if ext in self._IMAGE_PREVIEW_EXTS and os.path.isfile(resolved_path) and not abstract:
+                if ext in self._IMAGE_PREVIEW_EXTS and os.path.isfile(resolved_path):
+                    if abstract:
+                        preview_properties["OCR"] = abstract[:300]
                     preview = WoxPreview(
                         preview_type=WoxPreviewType.IMAGE,
-                        preview_data=resolved_path,
+                        preview_data=f"absolute:{resolved_path}",
                         preview_properties=preview_properties,
                     )
                 else:
                     if annex_rel_path:
                         header = f"Path: {annex_rel_path}\n"
-                        preview_data = f"{header}\n{abstract}" if abstract else f"{header}\n(메타데이터 전용 인덱스)"
+                        if abstract:
+                            preview_data = f"{header}\n{abstract}"
+                        elif annex_archived:
+                            preview_data = f"{header}\n(아카이브된 파일 — Enter로 열면 git annex get으로 가져옵니다)"
+                        elif os.path.isfile(resolved_path):
+                            size_kb = os.path.getsize(resolved_path) / 1024.0
+                            preview_data = f"{header}\n(바이너리/텍스트 미추출 파일, {size_kb:.1f} KB — Enter로 열기)"
+                        else:
+                            preview_data = f"{header}\n(경로/파일명 인덱스)"
                     else:
                         preview_data = abstract if abstract else f"File: {resolved_path}"
                     preview = WoxPreview(
@@ -746,10 +796,12 @@ class RecollSearchPlugin(Plugin):
                         preview_properties=preview_properties,
                     )
 
-                # Create result
+                # Create result with explicit relevancy score so Wox preserves rank order
+                result_score = max(1.0, float(item.get("computed_score", 0.0)) * 10.0 - rank_idx * 0.1)
                 result = Result(
                     title=title,
                     sub_title=sub_title,
+                    score=result_score,
                     icon=WoxImage(
                         image_type=WoxImageType.RELATIVE,
                         image_data="image/app.png",
