@@ -291,6 +291,7 @@ class RecollSearchPlugin(Plugin):
         }
     )
     _IMAGE_PREVIEW_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
+    _AUDIO_PREVIEW_EXTS = frozenset({".mp3", ".flac", ".wav", ".m4a", ".ogg", ".opus", ".aac", ".wma", ".aiff", ".aif"})
     _NOISE_PATH_MARKERS = (
         "/.config/",
         "/.gemini/",
@@ -301,6 +302,94 @@ class RecollSearchPlugin(Plugin):
         "/.local/state/",
     )
     _NOISE_FILENAMES = frozenset({"history", "saveplace", ".emacs.desktop", "recentf.eld"})
+
+    def _extract_audio_metadata(self, file_path: str) -> dict[str, str]:
+        """Extract audio duration, codec, bitrate, sample rate, and tags via ffprobe or afinfo."""
+        meta: dict[str, str] = {}
+        try:
+            size_bytes = os.path.getsize(file_path)
+            if size_bytes >= 1024 * 1024:
+                meta["size"] = f"{size_bytes / (1024 * 1024):.2f} MB"
+            else:
+                meta["size"] = f"{size_bytes / 1024:.1f} KB"
+        except Exception:
+            pass
+
+        ffprobe = shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe"
+        if ffprobe and os.path.isfile(ffprobe):
+            try:
+                res = subprocess.run(
+                    [ffprobe, "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", file_path],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    info = json.loads(res.stdout)
+                    fmt = info.get("format") or {}
+                    tags = {str(k).lower(): str(v) for k, v in (fmt.get("tags") or {}).items()}
+                    if tags.get("title"):
+                        meta["title"] = tags["title"]
+                    if tags.get("artist"):
+                        meta["artist"] = tags["artist"]
+                    if tags.get("album"):
+                        meta["album"] = tags["album"]
+                    if fmt.get("duration"):
+                        secs = int(float(fmt["duration"]))
+                        meta["duration"] = f"{secs // 60}:{secs % 60:02d}"
+                    if fmt.get("bit_rate"):
+                        meta["bitrate"] = f"{int(fmt['bit_rate']) // 1000} kbps"
+                    for st in info.get("streams") or []:
+                        if st.get("codec_type") == "audio":
+                            if st.get("codec_name"):
+                                meta["codec"] = str(st["codec_name"]).upper()
+                            if st.get("sample_rate"):
+                                sr = int(st["sample_rate"])
+                                meta["sample_rate"] = f"{sr / 1000:.1f} kHz"
+                            if st.get("channels"):
+                                ch = int(st["channels"])
+                                meta["channels"] = "Stereo" if ch == 2 else ("Mono" if ch == 1 else f"{ch}ch")
+                            break
+                    return meta
+            except Exception:
+                pass
+
+        if platform.system() == "Darwin" and shutil.which("afinfo"):
+            try:
+                res = subprocess.run(["afinfo", file_path], capture_output=True, text=True, timeout=2.0)
+                if res.returncode == 0:
+                    m_dur = re.search(r"estimated duration:\s*([0-9.]+)", res.stdout)
+                    if m_dur:
+                        secs = int(float(m_dur.group(1)))
+                        meta["duration"] = f"{secs // 60}:{secs % 60:02d}"
+                    m_br = re.search(r"bit rate:\s*(\d+)", res.stdout)
+                    if m_br:
+                        meta["bitrate"] = f"{int(m_br.group(1)) // 1000} kbps"
+            except Exception:
+                pass
+        return meta
+
+    async def preview_audio_action(self, ctx: Context, action_context: ActionContext) -> None:
+        """Quick Look / instant preview for audio files."""
+        url = action_context.context_data.get("url", "")
+        file_path = self._get_file_path(url)
+        if not file_path:
+            return
+        file_path = await self._ensure_annex_present(ctx, file_path)
+        if not file_path:
+            return
+        system = platform.system()
+        try:
+            if system == "Darwin" and shutil.which("qlmanage"):
+                subprocess.Popen(["qlmanage", "-p", file_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif shutil.which("ffplay"):
+                subprocess.Popen(["ffplay", "-nodisp", "-autoexit", file_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif system == "Darwin":
+                subprocess.Popen(["open", file_path])
+            else:
+                subprocess.Popen(["xdg-open", file_path])
+        except Exception as e:
+            await self.api.notify(ctx, f"Failed to preview audio: {str(e)}")
 
     def _compute_result_score(self, item: dict[str, Any], query: str) -> float:
         if item.get("error"):
@@ -766,7 +855,7 @@ class RecollSearchPlugin(Plugin):
                 if mimetype and not annex_rel_path:
                     preview_properties["MIME Type"] = mimetype
 
-                # Create preview (image preview for local image files, clean text body otherwise)
+                # Create preview (image preview, audio metadata card, or clean text body)
                 ext = os.path.splitext(resolved_path)[1].lower()
                 if ext in self._IMAGE_PREVIEW_EXTS and os.path.isfile(resolved_path):
                     if abstract:
@@ -774,6 +863,38 @@ class RecollSearchPlugin(Plugin):
                     preview = WoxPreview(
                         preview_type=WoxPreviewType.IMAGE,
                         preview_data=f"absolute:{resolved_path}",
+                        preview_properties=preview_properties,
+                    )
+                elif ext in self._AUDIO_PREVIEW_EXTS and os.path.isfile(resolved_path):
+                    ameta = self._extract_audio_metadata(resolved_path)
+                    actions.insert(
+                        1,
+                        ResultAction(
+                            name="Preview audio (Quick Look)",
+                            action=self.preview_audio_action,
+                            context_data=action_context_data,
+                        ),
+                    )
+                    if ameta.get("duration"):
+                        preview_properties["Duration"] = ameta["duration"]
+                    if ameta.get("codec"):
+                        preview_properties["Codec"] = ameta["codec"]
+                    if ameta.get("bitrate"):
+                        preview_properties["Bitrate"] = ameta["bitrate"]
+                    if ameta.get("sample_rate"):
+                        preview_properties["Sample Rate"] = ameta["sample_rate"]
+                    md_lines = [f"### 🎵 {ameta.get('title') or title_text}"]
+                    if ameta.get("artist") or ameta.get("album"):
+                        md_lines.append(f"- **Artist / Album**: {ameta.get('artist', '-')} / {ameta.get('album', '-')}")
+                    spec_parts = [p for p in [ameta.get("duration"), ameta.get("codec"), ameta.get("sample_rate"), ameta.get("bitrate"), ameta.get("channels"), ameta.get("size")] if p]
+                    if spec_parts:
+                        md_lines.append(f"- **Audio**: {' · '.join(spec_parts)}")
+                    md_lines.append(f"- **Path**: `{annex_rel_path or resolved_path}`")
+                    if abstract:
+                        md_lines.extend(["", "---", "", abstract])
+                    preview = WoxPreview(
+                        preview_type=WoxPreviewType.MARKDOWN,
+                        preview_data="\n".join(md_lines),
                         preview_properties=preview_properties,
                     )
                 else:
